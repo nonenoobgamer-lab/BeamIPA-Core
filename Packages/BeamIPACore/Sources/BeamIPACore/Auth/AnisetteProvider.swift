@@ -189,9 +189,21 @@ public struct AnisetteProbeResult: Sendable, Equatable {
     }
 }
 
+/// Result paired with the identifier of the Anisette source that produced it.
+public struct AnisetteFetchResult: Sendable {
+    public let headers: AnisetteHeaders
+    public let sourceKey: String
+
+    public init(headers: AnisetteHeaders, sourceKey: String) {
+        self.headers = headers
+        self.sourceKey = sourceKey
+    }
+}
+
 /// Tries native macOS Anisette first, then any configured fallback URL, local port 6969,
 /// and finally built-in / SideStore Anisette v3 servers when permitted.
 public struct CompositeAnisetteProvider: AnisetteProviding {
+    public static let nativeSourceKey = "native"
     public static let defaultLocalServerURL = URL(string: "http://127.0.0.1:6969")!
     public static let directoryURL = URL(string: "https://servers.sidestore.io/servers.json")!
     public static let fallbackMirrorURLs: [URL] = [
@@ -221,39 +233,55 @@ public struct CompositeAnisetteProvider: AnisetteProviding {
         try await fetchAnisetteHeaders(candidateOffset: 0)
     }
 
-    /// Fetches Anisette headers, rotating through pool mirrors when `candidateOffset > 0` (e.g. after GSA HTTP 503).
+    /// Fetches Anisette headers, rotating through pool mirrors when `candidateOffset > 0`
+    /// (e.g. after GSA `-22411`, `-36607`, or `HTTP 503`).
     public func fetchAnisetteHeaders(candidateOffset: Int) async throws -> AnisetteHeaders {
+        let excluded: Set<String> = candidateOffset > 0 ? [Self.nativeSourceKey] : []
+        return try await fetchAnisetteHeadersWithSource(
+            excluding: excluded,
+            poolOffset: candidateOffset
+        ).headers
+    }
+
+    /// Fetches Anisette headers while skipping any source keys whose headers Apple GSA previously rejected.
+    public func fetchAnisetteHeadersWithSource(
+        excluding excludedSources: Set<String>,
+        poolOffset: Int = 0
+    ) async throws -> AnisetteFetchResult {
         var lastError: Error?
 
-        if candidateOffset == 0 {
+        if !excludedSources.contains(Self.nativeSourceKey) {
             do {
                 let headers = try await NativeMacOSAnisetteProvider().fetchAnisetteHeaders()
-                return headers
+                return AnisetteFetchResult(headers: headers, sourceKey: Self.nativeSourceKey)
             } catch {
                 lastError = error
             }
         }
 
-        if let fallbackURL, candidateOffset == 0 {
+        if let fallbackURL, !excludedSources.contains(fallbackURL.absoluteString) {
             do {
-                return try await RemoteAnisetteProvider(
+                let headers = try await RemoteAnisetteProvider(
                     serverURL: fallbackURL,
                     timeoutInterval: 8
                 ).fetchAnisetteHeaders()
+                return AnisetteFetchResult(headers: headers, sourceKey: fallbackURL.absoluteString)
             } catch {
                 lastError = error
-                if !allowPublicPoolFallback {
+                if !allowPublicPoolFallback && excludedSources.contains(Self.defaultLocalServerURL.absoluteString) {
                     throw error
                 }
             }
         }
 
-        if candidateOffset == 0 && fallbackURL != Self.defaultLocalServerURL {
+        let localKey = Self.defaultLocalServerURL.absoluteString
+        if fallbackURL != Self.defaultLocalServerURL, !excludedSources.contains(localKey) {
             do {
-                return try await RemoteAnisetteProvider(
+                let headers = try await RemoteAnisetteProvider(
                     serverURL: Self.defaultLocalServerURL,
                     timeoutInterval: 2.0
                 ).fetchAnisetteHeaders()
+                return AnisetteFetchResult(headers: headers, sourceKey: localKey)
             } catch {
                 let nsErr = error as NSError
                 if nsErr.domain != NSURLErrorDomain {
@@ -264,15 +292,16 @@ public struct CompositeAnisetteProvider: AnisetteProviding {
 
         if allowPublicPoolFallback {
             let candidates = await Self.resolvePoolCandidates()
+                .filter { !excludedSources.contains($0.absoluteString) }
             if !candidates.isEmpty {
-                let start = candidateOffset % candidates.count
+                let start = poolOffset % candidates.count
                 let rotated = Array(candidates[start...] + candidates[..<start])
                 for candidate in rotated {
                     if let headers = try? await RemoteAnisetteProvider(
                         serverURL: candidate,
                         timeoutInterval: 4.5
                     ).fetchAnisetteHeaders() {
-                        return headers
+                        return AnisetteFetchResult(headers: headers, sourceKey: candidate.absoluteString)
                     }
                 }
             }

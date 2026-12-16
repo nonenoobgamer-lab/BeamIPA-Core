@@ -1,4 +1,5 @@
 import CGSAOpenSSL
+import CryptoKit
 import Foundation
 import Security
 
@@ -117,14 +118,21 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
             throw BeamIPAError.authenticationFailed("Apple ID and password are required.")
         }
 
-        let maxAttempts = (anisetteProvider is CompositeAnisetteProvider) ? 3 : 1
+        let maxAttempts = (anisetteProvider is CompositeAnisetteProvider) ? 5 : 1
         var lastError: Error?
         var preferredNon503Error: Error?
+        var failedSourceKeys: Set<String> = []
 
         for attempt in 0..<maxAttempts {
+            var currentSourceKey: String?
             let anisette: AnisetteHeaders
             if let composite = anisetteProvider as? CompositeAnisetteProvider {
-                anisette = try await composite.fetchAnisetteHeaders(candidateOffset: attempt)
+                let fetched = try await composite.fetchAnisetteHeadersWithSource(
+                    excluding: failedSourceKeys,
+                    poolOffset: attempt
+                )
+                anisette = fetched.headers
+                currentSourceKey = fetched.sourceKey
             } else {
                 anisette = try await anisetteProvider.fetchAnisetteHeaders()
             }
@@ -152,16 +160,16 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
                 if !isHTTP503 {
                     preferredNon503Error = error
                 }
-                let shouldRotateServer = isHTTP503
-                    || desc.contains("-36607")
-                    || desc.contains("-80043")
-                    || desc.contains("-80045")
-                    || desc.contains("-80046")
+                let shouldRotateServer = Self.shouldRotateAnisetteServer(for: desc)
                 if !shouldRotateServer || attempt + 1 >= maxAttempts {
                     throw preferredNon503Error ?? error
                 }
-                // Wait 5s before retrying GSA to avoid rapid back-to-back SRP 503s.
-                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                if let currentSourceKey {
+                    failedSourceKeys.insert(currentSourceKey)
+                }
+                // Brief pause before retrying GSA on a clean Anisette source.
+                let backoffNs: UInt64 = isHTTP503 ? 5_000_000_000 : 1_000_000_000
+                try? await Task.sleep(nanoseconds: backoffNs)
             }
         }
         throw preferredNon503Error ?? lastError ?? BeamIPAError.authenticationFailed("Apple GrandSlam returned HTTP 503.")
@@ -886,6 +894,30 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
         return dict
     }
 
+    /// Returns true when an Apple GrandSlam failure should rotate to the next Anisette source.
+    public static func shouldRotateAnisetteServer(for errorDescription: String) -> Bool {
+        let lower = errorDescription.lowercased()
+        return errorDescription.contains("HTTP 503")
+            || errorDescription.contains("-22411")
+            || errorDescription.contains("-22421")
+            || errorDescription.contains("-36607")
+            || errorDescription.contains("-80043")
+            || errorDescription.contains("-80045")
+            || errorDescription.contains("-80046")
+            || lower.contains("action cannot be completed at this time")
+    }
+
+    /// Returns a non-empty `X-Apple-I-MD-LU` value for GrandSlam requests when native or remote headers omit it.
+    public static func normalizedLocalUserID(_ anisette: AnisetteHeaders) -> String {
+        let trimmed = anisette.localUserID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty {
+            return trimmed
+        }
+        let seed = anisette.deviceUniqueIdentifier.isEmpty ? anisette.machineID : anisette.deviceUniqueIdentifier
+        let digest = SHA256.hash(data: Data(seed.utf8))
+        return digest.map { String(format: "%02X", $0) }.joined()
+    }
+
     /// Replaces blocked `com.apple.dt.Xcode/...` client tokens with `com.apple.akd/1.0` so Apple's
     /// GrandSlam edge WAF does not return HTTP 503.
     public static func normalizedGSAClientInfo(_ clientInfo: String) -> String {
@@ -913,7 +945,7 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
             "X-Xcode-Version": "15.0 (15A240d)",
             "X-Apple-I-MD-M": anisette.machineID,
             "X-Apple-I-MD": anisette.oneTimePassword,
-            "X-Apple-I-MD-LU": anisette.localUserID,
+            "X-Apple-I-MD-LU": Self.normalizedLocalUserID(anisette),
             "X-Apple-I-MD-RINFO": anisette.routingInfo,
             "X-Mme-Device-Id": anisette.deviceUniqueIdentifier,
             "X-MMe-Client-Info": anisette.clientInfo,
@@ -933,7 +965,7 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
             "X-Apple-Locale": Locale.current.identifier,
             "X-Apple-I-TimeZone": TimeZone.current.abbreviation() ?? "UTC",
             "X-Apple-I-MD": anisette.oneTimePassword,
-            "X-Apple-I-MD-LU": anisette.localUserID,
+            "X-Apple-I-MD-LU": Self.normalizedLocalUserID(anisette),
             "X-Apple-I-MD-M": anisette.machineID,
             "X-Apple-I-MD-RINFO": Int64(anisette.routingInfo) ?? 17_106_176,
             "X-Mme-Device-Id": anisette.deviceUniqueIdentifier,

@@ -1,9 +1,23 @@
 #import "CAnisetteBridge.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <dlfcn.h>
 #import <objc/message.h>
 #import <IOKit/IOKitLib.h>
 
 @implementation BeamIPANativeAnisetteBridge
+
++ (NSString *)fallbackLocalUserIDForDeviceID:(nullable NSString *)udid
+{
+    NSString *seed = (udid.length > 0) ? udid : (NSUserName() ?: @"beamipa-local-user");
+    NSData *data = [seed dataUsingEncoding:NSUTF8StringEncoding];
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02X", digest[i]];
+    }
+    return [hex copy];
+}
 
 + (BOOL)isAuthKitRuntimeAvailable
 {
@@ -71,7 +85,18 @@
                     }
                     NSString *serial = [self hardwareSerialNumber] ?: @"";
                     NSString *rinfo = routing ? [routing stringValue] : @"17106176";
-                    NSString *localUserID = @"";
+                    NSString *localUserID = nil;
+                    SEL luSel = NSSelectorFromString(@"localUserID");
+                    if ([dataObj respondsToSelector:luSel]) {
+                        typedef id (*LUFn)(id, SEL);
+                        id rawLU = ((LUFn)objc_msgSend)(dataObj, luSel);
+                        if ([rawLU isKindOfClass:[NSString class]] && ((NSString *)rawLU).length > 0) {
+                            localUserID = (NSString *)rawLU;
+                        }
+                    }
+                    if (localUserID.length == 0) {
+                        localUserID = [self fallbackLocalUserIDForDeviceID:udid];
+                    }
                     return @{
                         @"machineID": machineID,
                         @"oneTimePassword": otp,
@@ -97,7 +122,6 @@
             NSString *otp = dict[@"X-Apple-I-MD"];
             if (machineID.length > 0 && otp.length > 0) {
                 NSString *rinfo = [dict[@"X-Apple-I-MD-RINFO"] description] ?: @"17106176";
-                NSString *lu = dict[@"X-Apple-I-MD-LU"] ?: @"";
                 NSString *devID = dict[@"X-Mme-Device-Id"] ?: @"";
                 if (devID.length == 0) {
                     SEL udidSel = NSSelectorFromString(@"machineUDID");
@@ -105,6 +129,10 @@
                         typedef id (*NoArgFn)(id, SEL);
                         devID = ((NoArgFn)objc_msgSend)(aosClass, udidSel) ?: @"";
                     }
+                }
+                NSString *lu = dict[@"X-Apple-I-MD-LU"] ?: @"";
+                if (lu.length == 0) {
+                    lu = [self fallbackLocalUserIDForDeviceID:devID];
                 }
                 return @{
                     @"machineID": machineID,
