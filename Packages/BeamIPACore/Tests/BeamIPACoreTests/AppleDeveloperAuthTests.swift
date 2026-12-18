@@ -40,4 +40,11 @@ final class AppleDeveloperAuthTests: XCTestCase {
         )
         XCTAssertEqual(AppleDeveloperAuthClient.normalizedLocalUserID(presentLU), "EXISTINGLUHEX")
     }
+
+    func testLooksLikeAppSpecificPasswordMatchesOnlyAppleFormat() {
+        XCTAssertTrue(AppleDeveloperAuthClient.looksLikeAppSpecificPassword("abcd-efgh-ijkl-mnop"))
+        XCTAssertTrue(AppleDeveloperAuthClient.looksLikeAppSpecificPassword(" wxyz-abcd-efgh-ijkl "))
+        XCTAssertFalse(AppleDeveloperAuthClient.looksLikeAppSpecificPassword("MyMainPassword!123"))
+        XCTAssertFalse(AppleDeveloperAuthClient.looksLikeAppSpecificPassword("ABCD-EFGH-IJKL-MNOP"))
+    }
 }

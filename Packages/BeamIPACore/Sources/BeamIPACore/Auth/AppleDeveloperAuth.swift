@@ -117,6 +117,9 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
         guard !trimmedAppleID.isEmpty, !password.isEmpty else {
             throw BeamIPAError.authenticationFailed("Apple ID and password are required.")
         }
+        if Self.looksLikeAppSpecificPassword(password) {
+            throw BeamIPAError.authenticationFailed("You entered an App-Specific Password (xxxx-xxxx-xxxx-xxxx). Use your main Apple ID password (-22406).")
+        }
 
         let maxAttempts = (anisetteProvider is CompositeAnisetteProvider) ? 5 : 1
         var lastError: Error?
@@ -892,6 +895,15 @@ public struct AppleDeveloperAuthClient: AppleDeveloperAuthServing {
             throw BeamIPAError.authenticationFailed("Invalid response from Apple Developer Services (\(action)).")
         }
         return dict
+    }
+
+    /// Returns true when `password` matches Apple's `xxxx-xxxx-xxxx-xxxx` App-Specific Password format.
+    public static func looksLikeAppSpecificPassword(_ password: String) -> Bool {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+        return parts.count == 4 && parts.allSatisfy { segment in
+            segment.count == 4 && segment.allSatisfy { $0.isASCII && $0.isLowercase }
+        }
     }
 
     /// Returns true when an Apple GrandSlam failure should rotate to the next Anisette source.
